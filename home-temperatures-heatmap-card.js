@@ -1,5 +1,5 @@
 /*
- * Home Temperatures Heatmap Card for Home Assistant, v1.1.0
+ * Home Temperatures Heatmap Card for Home Assistant, v1.1.1
  * Paints live room temperatures over a floor plan, with 24 hour playback.
  */
 
@@ -29,8 +29,8 @@ const num = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 const TEXT = {
-  en: { in: "Interior", out: "Exterior", now: "Now", warmer: "warmer inside", cooler: "cooler inside", same: "Same as outside" },
-  pt: { in: "Interior", out: "Exterior", now: "Agora", warmer: "mais quente dentro", cooler: "mais fresco dentro", same: "Igual ao exterior" },
+  en: { in: "Interior", out: "Exterior", now: "Now", warmer: "warmer inside", cooler: "cooler inside", same: "Same as outside", short: "inside" },
+  pt: { in: "Interior", out: "Exterior", now: "Agora", warmer: "mais quente dentro", cooler: "mais fresco dentro", same: "Igual ao exterior", short: "dentro" },
 };
 const words = (hass) => TEXT[(hass?.locale?.language || "en").slice(0, 2)] || TEXT.en;
 // Sensors report the temperature as their state, weather entities as an attribute.
@@ -371,7 +371,9 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
       i.b.textContent = deg(inside); i.t.textContent = w.in;
       o.b.textContent = deg(outside); o.t.textContent = w.out;
       const d = inside === null || outside === null ? null : round1(inside - round1(outside));
-      diff.textContent = d === null ? "" : d === 0 ? w.same : `${deg(Math.abs(d))} ${d > 0 ? w.warmer : w.cooler}`;
+      const long = d === null ? "" : d === 0 ? w.same : `${deg(Math.abs(d))} ${d > 0 ? w.warmer : w.cooler}`;
+      const short = d === null ? "" : `${d > 0 ? "+" : d < 0 ? "−" : ""}${deg(Math.abs(d))} ${w.short}`;
+      diff.replaceChildren(el("span", { className: "long", textContent: long }), el("span", { className: "short", textContent: short }));
     }
     this._labels.forEach(({ label, value, name }, i) => {
       const v = values[i];
@@ -528,12 +530,18 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
 
 const CARD_CSS = `
   :host { display: block; }
-  ha-card { display: block; padding: 12px; overflow: hidden; color: var(--primary-text-color); }
+  ha-card { display: block; container-type: inline-size; padding: 12px; overflow: hidden; color: var(--primary-text-color); }
   h2 { margin: 2px 4px 12px; font-size: 1.15rem; font-weight: 500; }
   .summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; margin: 0 4px 12px; font-size: .9rem; color: var(--secondary-text-color); }
   .summary b { margin-right: 6px; font-size: 1.5rem; font-weight: 600; color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
   .summary button { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
-  .summary .diff { margin-left: auto; }
+  .summary .short { display: none; }
+  @container (max-width: 450px) {
+    .summary .long { display: none; }
+    .summary .short { display: inline; }
+    .summary { gap: 4px 12px; font-size: .78rem; }
+    .summary b { margin-right: 4px; font-size: 1.2rem; }
+  }
   .msg { margin: 12px 4px; color: var(--secondary-text-color); overflow-wrap: anywhere; }
   .stage { position: relative; isolation: isolate; container-type: inline-size; background: #fff; border-radius: 8px; overflow: hidden; }
   img { display: block; width: 100%; }
