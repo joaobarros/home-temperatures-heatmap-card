@@ -1,5 +1,5 @@
 /*
- * Home Temperatures Heatmap Card for Home Assistant, v1.1.1
+ * Home Temperatures Heatmap Card for Home Assistant, v1.1.2
  * Paints live room temperatures over a floor plan, with 24 hour playback.
  */
 
@@ -636,8 +636,38 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
 
   _field(label, input) { return el("label", {}, el("span", { textContent: label }), input); }
 
+  _scroller() {
+    for (let n = this; n; n = n.assignedSlot || n.parentNode || n.host) {
+      if (n instanceof Element && n.scrollHeight > n.clientHeight && /auto|scroll/.test(getComputedStyle(n).overflowY)) return n;
+    }
+    return document.scrollingElement;
+  }
+
+  // Redraw without losing the user's place: the box they are working in stays where it is on screen.
   _render() {
     if (!this._config || !this._hass) return;
+    const root = this.shadowRoot;
+    const focused = root.activeElement;
+    const box = focused?.closest("fieldset") || root.querySelector("fieldset.active");
+    const key = box?.dataset.key;
+    const top = box?.getBoundingClientRect().top;
+    const index = focused ? [...root.querySelectorAll("button, input, select")].indexOf(focused) : -1;
+    const control = box && focused ? [...box.querySelectorAll("button, input, select")].indexOf(focused) : -1;
+    const scroller = this._scroller();
+    const scrolled = scroller?.scrollTop;
+
+    this._build();
+
+    const again = key && root.querySelector(`fieldset[data-key="${key}"]`);
+    const target = control >= 0 && again ? again.querySelectorAll("button, input, select")[control]
+      : box ? null : root.querySelectorAll("button, input, select")[index];
+    target?.focus({ preventScroll: true });
+    if (!scroller) return;
+    scroller.scrollTop = scrolled;
+    if (again) scroller.scrollTop += again.getBoundingClientRect().top - top;
+  }
+
+  _build() {
     const c = this._config;
     const root = this.shadowRoot;
     root.replaceChildren(el("style", { textContent: EDITOR_CSS }));
@@ -647,7 +677,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       input.onchange = () => {
         const v = type === "number" ? num(input.value) : input.value.trim();
         if (v === null || v === "") delete c[key]; else c[key] = v;
-        this._commit();
+        this._commit(key === "image"); // a redraw here would swallow the tap that left the field
       };
       return input;
     };
@@ -680,7 +710,8 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       ...(mode.value === "smooth" ? [this._field("Fade width (1 sharp, 20 very soft)", text("fade", "8", "number"))] : []),
     );
 
-    if (c.image) root.append(this._plan());
+    // While a room is drawn or a sensor placed, the plan sits inside its box instead.
+    if (c.image && this._active < 0 && this._placing < 0) root.append(this._plan());
 
     c.rooms.forEach((room, i) => root.append(this._room(room, i, sensors)));
     const add = el("button", { type: "button", className: "main", textContent: "Add room" });
@@ -689,7 +720,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       this._active = c.image ? c.rooms.length - 1 : -1;
       this._placing = -1;
       this._commit();
-      this._showPlan();
+      this._showActive();
     };
     root.append(add);
 
@@ -702,7 +733,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       this._placing = c.sensors.length - 1;
       this._active = -1;
       this._commit();
-      this._showPlan();
+      this._showActive();
     };
     root.append(more);
   }
@@ -744,7 +775,20 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     }
   }
 
-  _showPlan() { this.shadowRoot.querySelector(".stage")?.scrollIntoView({ block: "center", behavior: "smooth" }); }
+  _showActive() {
+    this.shadowRoot.activeElement?.blur();
+    const boxes = this.shadowRoot.querySelectorAll("fieldset");
+    const box = this.shadowRoot.querySelector("fieldset.active") || [...boxes].filter((b) => b.dataset.key.startsWith("room")).pop();
+    box?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
+  _rename(target, input, fallback) {
+    target.name = input.value.trim();
+    input.closest("fieldset").querySelector("legend").textContent = target.name || fallback;
+    const plan = this.shadowRoot.querySelector(".plan");
+    if (plan) plan.replaceWith(this._plan());
+    this._commit(false);
+  }
 
   _picker(target, sensors) {
     const select = el("select", {}, new Option("Choose a sensor", ""));
@@ -759,28 +803,30 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     const active = this._placing === i;
     const room = this._config.rooms[roomAt(this._config.rooms, sensor)];
     const name = el("input", { type: "text", value: sensor.name || "", placeholder: "By the window" });
-    name.onchange = () => { sensor.name = name.value.trim(); this._commit(); };
+    name.onchange = () => this._rename(sensor, name, `Extra sensor ${i + 1}`);
     const place = el("button", { type: "button", className: active ? "main" : "", textContent: active ? "Cancel" : isPlaced(sensor) ? "Move" : "Place on plan" });
-    place.onclick = () => { this._placing = active ? -1 : i; this._active = -1; this._render(); if (!active) this._showPlan(); };
+    place.onclick = () => { this._placing = active ? -1 : i; this._active = -1; this._render(); };
     const remove = el("button", { type: "button", className: "danger", textContent: "Remove" });
     remove.onclick = () => { this._config.sensors.splice(i, 1); this._placing = -1; this._commit(); };
     const where = !isPlaced(sensor) ? "Not on the plan yet."
       : room ? `In ${room.name || "a room"}.` : "Outside the rooms, so it shows its reading but doesn't change the colours.";
-    return el("fieldset", { className: active ? "active" : "" },
+    const box = el("fieldset", { className: active ? "active" : "" },
       el("legend", { textContent: sensor.name || `Extra sensor ${i + 1}` }),
       this._field("Name", name), this._picker(sensor, sensors), el("p", { textContent: where }),
-      el("div", { className: "buttons" }, place, remove));
+      ...(active ? [this._plan()] : []), el("div", { className: "buttons" }, place, remove));
+    box.dataset.key = `sensor-${i}`;
+    return box;
   }
 
   _room(room, i, sensors) {
     const name = el("input", { type: "text", value: room.name || "", placeholder: "Living room" });
-    name.onchange = () => { room.name = name.value.trim(); this._commit(); };
+    name.onchange = () => this._rename(room, name, `Room ${i + 1}`);
 
     const active = this._active === i;
     const draw = el("button", { type: "button", textContent: active ? "Done" : hasOutline(room) ? "Edit outline" : "Draw outline" });
     draw.className = active ? "main" : "";
     draw.disabled = !this._config.image;
-    draw.onclick = () => { this._active = active ? -1 : i; this._placing = -1; this._render(); if (!active) this._showPlan(); };
+    draw.onclick = () => { this._active = active ? -1 : i; this._placing = -1; this._render(); };
     const buttons = el("div", { className: "buttons" }, draw);
     if (active && room.points?.length) {
       const undo = el("button", { type: "button", textContent: "Undo corner" });
@@ -792,9 +838,11 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     const remove = el("button", { type: "button", className: "danger", textContent: "Remove" });
     remove.onclick = () => { this._config.rooms.splice(i, 1); this._active = -1; this._commit(); };
     buttons.append(remove);
-    return el("fieldset", { className: active ? "active" : "" },
+    const box = el("fieldset", { className: active ? "active" : "" },
       el("legend", { textContent: room.name || `Room ${i + 1}` }),
-      this._field("Name", name), this._picker(room, sensors), buttons);
+      this._field("Name", name), this._picker(room, sensors), ...(active ? [this._plan()] : []), buttons);
+    box.dataset.key = `room-${i}`;
+    return box;
   }
 
   _recentre(room) {
@@ -905,7 +953,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     const hint = placing ? `Tap where ${placing.name || "the sensor"} is.` : room
       ? `Tap each corner of ${room.name || "the room"} in order. Drag a corner to adjust it.`
       : c.rooms.length ? "Drag a label to where its sensor is." : "Add a room to start outlining it.";
-    return el("div", {}, stage, el("p", { textContent: hint }));
+    return el("div", { className: "plan" }, stage, el("p", { textContent: hint }));
   }
 }
 
@@ -917,7 +965,7 @@ const EDITOR_CSS = `
   input, select { box-sizing: border-box; width: 100%; min-height: 42px; padding: 8px 10px; font: inherit; font-size: 16px; color: inherit;
     background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #ccc); border-radius: 6px; }
   .row, .buttons { display: flex; gap: 10px; flex-wrap: wrap; }
-  fieldset { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--divider-color, #ccc); border-radius: 8px; }
+  fieldset { scroll-margin-top: 12px; display: grid; gap: 10px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--divider-color, #ccc); border-radius: 8px; }
   fieldset.active { border-color: var(--primary-color); }
   legend { padding: 0 6px; font-weight: 500; }
   button { min-height: 40px; padding: 0 14px; font: inherit; color: inherit; cursor: pointer;
