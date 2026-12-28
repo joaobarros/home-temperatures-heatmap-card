@@ -1,27 +1,38 @@
 /*
- * Home Temperatures Heatmap Card for Home Assistant, v1.1.2
- * Paints live room temperatures over a floor plan, with 24 hour playback.
+ * Home Temperatures Heatmap Card for Home Assistant, v1.2.0
+ * Paints live room temperatures and humidity over a floor plan, with 24 hour playback.
  */
 
-const COLOR_STOPS = [
-  [0.0, [44, 95, 184]],
-  [0.25, [98, 174, 219]],
-  [0.5, [246, 234, 168]],
-  [0.75, [240, 138, 60]],
-  [1.0, [196, 38, 46]],
-];
+const COLOR_STOPS = {
+  temperature: [
+    [0.0, [44, 95, 184]],
+    [0.25, [98, 174, 219]],
+    [0.5, [246, 234, 168]],
+    [0.75, [240, 138, 60]],
+    [1.0, [196, 38, 46]],
+  ],
+  humidity: [ // sandy when dry, teal when humid
+    [0.0, [201, 146, 72]],
+    [0.25, [236, 208, 146]],
+    [0.5, [232, 240, 222]],
+    [0.75, [92, 184, 176]],
+    [1.0, [12, 104, 122]],
+  ],
+};
 const STEPS = 288; // 24 h in 5 minute steps
 const DAY = 86400;
 
-const LUT = Array.from({ length: 256 }, (_, i) => {
+const table = (stops) => Array.from({ length: 256 }, (_, i) => {
   const t = i / 255;
   let k = 1;
-  while (k < COLOR_STOPS.length - 1 && t > COLOR_STOPS[k][0]) k++;
-  const [t0, a] = COLOR_STOPS[k - 1];
-  const [t1, b] = COLOR_STOPS[k];
+  while (k < stops.length - 1 && t > stops[k][0]) k++;
+  const [t0, a] = stops[k - 1];
+  const [t1, b] = stops[k];
   const f = (t - t0) / (t1 - t0);
   return a.map((v, c) => Math.round(v + (b[c] - v) * f));
 });
+const LUT = { temperature: table(COLOR_STOPS.temperature), humidity: table(COLOR_STOPS.humidity) };
+const FIELD = { temperature: "entity", humidity: "humidity" }; // where rooms and sensors keep each entity
 
 const num = (v) => {
   if (v === null || v === undefined || v === "") return null;
@@ -29,12 +40,16 @@ const num = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 const TEXT = {
-  en: { in: "Interior", out: "Exterior", now: "Now", warmer: "warmer inside", cooler: "cooler inside", same: "Same as outside", short: "inside" },
-  pt: { in: "Interior", out: "Exterior", now: "Agora", warmer: "mais quente dentro", cooler: "mais fresco dentro", same: "Igual ao exterior", short: "dentro" },
+  en: { in: "Interior", out: "Exterior", now: "Now", warmer: "warmer inside", cooler: "cooler inside", same: "Same as outside", short: "inside", temperature: "Temperature", humidity: "Humidity" },
+  pt: { in: "Interior", out: "Exterior", now: "Agora", warmer: "mais quente dentro", cooler: "mais fresco dentro", same: "Igual ao exterior", short: "dentro", temperature: "Temperatura", humidity: "Humidade" },
 };
 const words = (hass) => TEXT[(hass?.locale?.language || "en").slice(0, 2)] || TEXT.en;
-// Sensors report the temperature as their state, weather entities as an attribute.
-const reading = (state) => num(state?.entity_id?.startsWith("weather.") ? state.attributes.temperature : state?.state);
+// Sensors report the reading as their state, weather entities as an attribute.
+const reading = (state, view) => num(state?.entity_id?.startsWith("weather.") ? state.attributes[view] : state?.state);
+const outsideEntity = (config, view) => {
+  if (view === "temperature") return config.outside;
+  return config.outside_humidity || (config.outside?.startsWith("weather.") ? config.outside : undefined);
+};
 const fire = (node, type, detail) =>
   node.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
 const el = (tag, props = {}, ...children) => {
@@ -130,6 +145,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._step = STEPS;
+    this._view = "temperature";
   }
 
   setConfig(config) {
@@ -141,9 +157,11 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     // Rooms first, then the extra sensors placed on the plan. A room's temperature comes
     // from its members: its own sensor plus any extra ones standing inside its outline.
     const rooms = this._config.rooms;
-    this._items = [...rooms, ...(config.sensors || []).filter((x) => x.entity && isPlaced(x))];
-    this._members = rooms.map((r, i) => (r.entity ? [i] : []));
-    this._items.slice(rooms.length).forEach((x, k) => this._members[roomAt(rooms, x)]?.push(rooms.length + k));
+    this._items = [...rooms, ...(config.sensors || []).filter((x) => (x.entity || x.humidity) && isPlaced(x))];
+    const has = (view) => Boolean(this._items.some((x) => x[FIELD[view]]) || (view === "humidity" ? config.outside_humidity : config.outside));
+    this._views = has("humidity") ? (has("temperature") ? ["temperature", "humidity"] : ["humidity"]) : ["temperature"];
+    if (!this._views.includes(this._view)) this._view = this._views[0];
+    this._join();
     this._history = null;
     this._step = STEPS;
     this._sig = null;
@@ -156,6 +174,27 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     this._update();
   }
 
+  _entity(item) { return item[FIELD[this._view]]; }
+
+  // Which sensors make up each room's reading in the current view.
+  _join() {
+    const rooms = this._config.rooms;
+    this._members = rooms.map((r, i) => (this._entity(r) ? [i] : []));
+    this._items.slice(rooms.length).forEach((x, k) => {
+      if (this._entity(x)) this._members[roomAt(rooms, x)]?.push(rooms.length + k);
+    });
+    this._weights = null;
+  }
+
+  _show(view) {
+    this._view = view;
+    this._join();
+    this._sig = null;
+    this._update();
+  }
+
+  _moreInfo(entityId) { if (entityId) fire(this, "hass-more-info", { entityId }); }
+
   disconnectedCallback() { this._stop(); }
   getCardSize() { return 6; }
   getGridOptions() { return { columns: 12, min_columns: 6 }; }
@@ -166,7 +205,18 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     root.replaceChildren(el("style", { textContent: CARD_CSS }));
     const card = el("ha-card");
     root.append(card);
-    if (c.title) card.append(el("h2", { textContent: c.title }));
+    this._tabs = null;
+    const head = el("div", { className: "head" });
+    if (c.title) head.append(el("h2", { textContent: c.title }));
+    if (this._views.length > 1 && c.image) {
+      this._tabs = this._views.map((view) => {
+        const button = el("button", { type: "button" });
+        button.onclick = () => this._show(view);
+        return { view, button };
+      });
+      head.append(el("div", { className: "tabs" }, ...this._tabs.map((t) => t.button)));
+    }
+    if (head.childElementCount) card.append(head);
 
     if (!c.image) {
       this._canvas = null;
@@ -175,13 +225,13 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     }
 
     this._summary = null;
-    if (c.outside) {
+    if (c.outside || c.outside_humidity) {
       const part = () => { const b = el("b"), t = el("span"); return { b, t }; };
       const inside = part(), outside = part(), diff = el("span", { className: "diff" });
       const button = el("button", { type: "button" }, outside.b, outside.t);
-      button.onclick = () => fire(this, "hass-more-info", { entityId: c.outside });
+      button.onclick = () => this._moreInfo(outsideEntity(c, this._view));
       card.append(el("div", { className: "summary" }, el("div", {}, inside.b, inside.t), button, diff));
-      this._summary = { inside, outside, diff };
+      this._summary = { inside, outside, diff, button };
     }
 
     this._canvas = el("canvas");
@@ -212,7 +262,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
       if (c.show_names) label.append(name);
       label.style.left = `${x}%`;
       label.style.top = `${y}%`;
-      label.onclick = () => room.entity && fire(this, "hass-more-info", { entityId: room.entity });
+      label.onclick = () => this._moreInfo(this._entity(room));
       this._stage.append(label);
       return { label, value, name };
     });
@@ -223,17 +273,16 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
       const [x, y] = spot;
       label.style.left = `${x}%`;
       label.style.top = `${y}%`;
-      label.onclick = () => fire(this, "hass-more-info", { entityId: c.outside });
+      label.onclick = () => this._moreInfo(outsideEntity(c, this._view));
       this._stage.append(label);
-      this._summary.label = { value, name };
+      this._summary.label = { label, value, name };
     }
     card.append(this._stage, this._error);
 
     this._lo = el("span");
     this._hi = el("span");
-    const ramp = el("i");
-    ramp.style.background = `linear-gradient(90deg, ${COLOR_STOPS.map(([t, rgb]) => `rgb(${rgb}) ${t * 100}%`).join(",")})`;
-    card.append(el("div", { className: "legend" }, this._lo, ramp, this._hi));
+    this._ramp = el("i");
+    card.append(el("div", { className: "legend" }, this._lo, this._ramp, this._hi));
 
     if (c.history) {
       this._play = el("button", { className: "play", type: "button", textContent: "▶" });
@@ -254,7 +303,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     if (this._history && now - this._history.end < 300) return true;
     if (this._loading) return this._loading;
     const config = this._config;
-    const ids = [...new Set([...this._items.map((r) => r.entity), config.outside].filter((id) => id?.startsWith("sensor.")))];
+    const ids = [...new Set([...this._items.flatMap((r) => [r.entity, r.humidity]), config.outside, config.outside_humidity].filter((id) => id?.startsWith("sensor.")))];
     if (!ids.length) return false;
     this._time.textContent = "Loading…";
     this._loading = this._hass.callWS({
@@ -325,7 +374,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
 
   _value(entity) {
     if (!entity) return null;
-    if (this._step >= STEPS || !this._history) return reading(this._hass.states[entity]);
+    if (this._step >= STEPS || !this._history) return reading(this._hass.states[entity], this._view);
     const rows = this._history.data[entity] || [];
     const t = this._timeAt(this._step);
     let lo = 0, hi = rows.length;
@@ -340,37 +389,49 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     if (!this._hass || !this._config || !this._canvas) return;
     const c = this._config;
     const items = this._items;
-    const values = items.map((r) => this._value(r.entity));
-    const outside = this._value(c.outside);
-    const states = items.map((r) => this._hass.states[r.entity]);
-    const unit = states.map((s) => s?.attributes?.unit_of_measurement).find(Boolean) || "°C";
-    const names = items.map((r, i) => r.name || states[i]?.attributes?.friendly_name || r.entity || "No sensor");
-    const sig = JSON.stringify([values, outside, unit, names, this._hass.locale?.language]);
+    const humid = this._view === "humidity";
+    const values = items.map((r) => this._value(this._entity(r)));
+    const outsideId = outsideEntity(c, this._view);
+    const outside = this._value(outsideId);
+    const states = items.map((r) => this._hass.states[this._entity(r)]);
+    const unit = humid ? "%" : states.map((s) => s?.attributes?.unit_of_measurement).find(Boolean) || "°C";
+    const names = items.map((r, i) => r.name || states[i]?.attributes?.friendly_name || this._entity(r) || "No sensor");
+    const sig = JSON.stringify([this._view, values, outside, unit, names, this._hass.locale?.language]);
     if (sig === this._sig) return; // most Home Assistant updates are about other entities
     this._sig = sig;
 
     const f = unit.includes("F");
-    const min = num(c.min) ?? (f ? 61 : 16);
-    let max = num(c.max) ?? (f ? 82 : 28);
+    const mark = humid ? "%" : "°";
+    const min = num(humid ? c.humidity_min : c.min) ?? (humid ? 30 : f ? 61 : 16);
+    let max = num(humid ? c.humidity_max : c.max) ?? (humid ? 70 : f ? 82 : 28);
     if (max <= min) max = min + 1;
-    this._lo.textContent = `${min}°`;
-    this._hi.textContent = `${max}°`;
+    this._lo.textContent = `${min}${mark}`;
+    this._hi.textContent = `${max}${mark}`;
+    this._ramp.style.background = `linear-gradient(90deg, ${COLOR_STOPS[this._view].map(([t, rgb]) => `rgb(${rgb}) ${t * 100}%`).join(",")})`;
     const lang = this._hass.locale?.language;
     const roomValues = this._members.map((list) => {
       const live = list.map((k) => values[k]).filter((v) => v !== null);
       return live.length ? live.reduce((a, b) => a + b, 0) / live.length : null;
     });
-    const deg = (v) => (v === null ? "–" : `${v.toLocaleString(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}°`);
+    const digits = humid ? 0 : 1;
+    const deg = (v) => (v === null ? "–" : `${v.toLocaleString(lang, { minimumFractionDigits: digits, maximumFractionDigits: digits })}${mark}`);
     const w = words(this._hass);
+    this._tabs?.forEach(({ view, button }) => {
+      button.textContent = w[view];
+      button.setAttribute("aria-pressed", String(view === this._view));
+    });
     if (this._time && this._step >= STEPS && !this._loading) this._time.textContent = w.now;
     if (this._summary) {
       const known = (c.rooms.some(hasOutline) ? roomValues : values).filter((v) => v !== null);
       const inside = known.length ? round1(known.reduce((a, b) => a + b, 0) / known.length) : null;
-      const { inside: i, outside: o, diff, label } = this._summary;
+      const { inside: i, outside: o, diff, label, button } = this._summary;
+      button.hidden = !outsideId;
+      if (label) label.label.hidden = !outsideId;
       if (label) { label.value.textContent = deg(outside); label.name.textContent = w.out; }
       i.b.textContent = deg(inside); i.t.textContent = w.in;
       o.b.textContent = deg(outside); o.t.textContent = w.out;
-      const d = inside === null || outside === null ? null : round1(inside - round1(outside));
+      // Relative humidity depends on the temperature, so comparing inside with outside would mislead.
+      const d = humid || inside === null || outside === null ? null : round1(inside - round1(outside));
       const long = d === null ? "" : d === 0 ? w.same : `${deg(Math.abs(d))} ${d > 0 ? w.warmer : w.cooler}`;
       const short = d === null ? "" : `${d > 0 ? "+" : d < 0 ? "−" : ""}${deg(Math.abs(d))} ${w.short}`;
       diff.replaceChildren(el("span", { className: "long", textContent: long }), el("span", { className: "short", textContent: short }));
@@ -381,7 +442,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
       name.textContent = names[i];
       label.title = v === null ? `${names[i]}: no reading` : `${names[i]}: ${v} ${unit}`;
       label.classList.toggle("off", v === null);
-      label.hidden = !items[i].entity && items.some((r) => r.entity);
+      label.hidden = !this._entity(items[i]) && items.some((r) => this._entity(r));
     });
     this._paint(values, roomValues, min, max, outside);
   }
@@ -391,7 +452,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
     const ctx = this._canvas.getContext("2d");
     ctx.clearRect(0, 0, W, H);
     const rooms = this._config.rooms;
-    const color = (v) => LUT[Math.round(Math.min(1, Math.max(0, (v - min) / (max - min))) * 255)];
+    const color = (v) => LUT[this._view][Math.round(Math.min(1, Math.max(0, (v - min) / (max - min))) * 255)];
     const sensors = this._items
       .map((r, i) => { const [x, y] = labelPos(r); return { i, v: values[i], x: (x / 100) * W, y: (y / 100) * H }; })
       .filter((s) => s.v !== null);
@@ -531,10 +592,15 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
 const CARD_CSS = `
   :host { display: block; }
   ha-card { display: block; container-type: inline-size; padding: 12px; overflow: hidden; color: var(--primary-text-color); }
-  h2 { margin: 2px 4px 12px; font-size: 1.15rem; font-weight: 500; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 2px 4px 12px; }
+  h2 { margin: 0; font-size: 1.15rem; font-weight: 500; }
+  .tabs { display: flex; margin-left: auto; padding: 3px; border-radius: 10px; background: var(--secondary-background-color, #eee); }
+  .tabs button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: none; color: var(--secondary-text-color); font: inherit; font-size: .85rem; cursor: pointer; }
+  .tabs button[aria-pressed="true"] { background: var(--card-background-color, #fff); color: var(--primary-text-color); font-weight: 500; }
   .summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; margin: 0 4px 12px; font-size: .9rem; color: var(--secondary-text-color); }
   .summary b { margin-right: 6px; font-size: 1.5rem; font-weight: 600; color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
   .summary button { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+  .summary button[hidden] { display: none; }
   .summary .short { display: none; }
   @container (max-width: 450px) {
     .summary .long { display: none; }
@@ -555,7 +621,7 @@ const CARD_CSS = `
   .label span { max-width: 9em; text-align: center; color: #4a4f57; }
   .label[hidden] { display: none; }
   .label.off { color: #6a6f77; }
-  .label:focus-visible, .summary button:focus-visible, .play:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .label:focus-visible, .tabs button:focus-visible, .summary button:focus-visible, .play:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
   .legend, .time { display: flex; align-items: center; gap: 10px; margin: 12px 4px 0; font-size: .85rem;
     color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
   .legend i { flex: 1; height: 8px; border-radius: 4px; }
@@ -600,11 +666,30 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     if (render) this._render();
   }
 
-  _sensors() {
+  _sensors(view) {
     return Object.values(this._hass.states)
-      .filter((s) => s.entity_id.startsWith("sensor.") &&
-        (s.attributes.device_class === "temperature" || /^°[CF]$/.test(s.attributes.unit_of_measurement || "")))
+      .filter((s) => s.entity_id.startsWith("sensor.") && (s.attributes.device_class === view ||
+        (view === "temperature" && /^°[CF]$/.test(s.attributes.unit_of_measurement || ""))))
       .map((s) => [s.entity_id, s.attributes.friendly_name || s.entity_id, this._area(s.entity_id)]);
+  }
+
+  // The humidity sensor on the same device as a temperature sensor, if there is exactly one.
+  _twin(id) {
+    const { entities, states } = this._hass;
+    const device = entities?.[id]?.device_id;
+    if (!device) return "";
+    const found = Object.keys(entities).filter((x) => entities[x].device_id === device && states[x]?.attributes.device_class === "humidity");
+    return found.length === 1 ? found[0] : "";
+  }
+
+  // Choosing a temperature sensor also picks its humidity twin, unless another one was chosen by hand.
+  _choose(target, field, humidityField, id) {
+    const before = this._twin(target[field]);
+    if (!target[humidityField] || target[humidityField] === before) {
+      const twin = this._twin(id);
+      if (twin) target[humidityField] = twin; else delete target[humidityField];
+    }
+    target[field] = id;
   }
 
   // An entity's own area wins over its device's, as in the rest of Home Assistant.
@@ -685,18 +770,22 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     mode.value = c.mode || "smooth";
     mode.onchange = () => { c.mode = mode.value; this._commit(); };
 
-    const sensors = this._sensors();
+    const sensors = { temperature: this._sensors("temperature"), humidity: this._sensors("humidity") };
     const outside = el("select", {}, new Option("Don't show", ""));
     const weather = Object.values(this._hass.states).filter((s) => s.entity_id.startsWith("weather."));
     if (weather.length) {
-      const group = el("optgroup", { label: "Weather (current temperature only)" });
+      const group = el("optgroup", { label: "Weather (current reading only)" });
       weather.forEach((s) => group.append(new Option(`${s.attributes.friendly_name || s.entity_id} (${s.entity_id})`, s.entity_id)));
       outside.append(group);
     }
-    this._addChoices(outside, sensors);
+    this._addChoices(outside, sensors.temperature);
     if (c.outside && ![...outside.options].some((o) => o.value === c.outside)) outside.append(new Option(c.outside, c.outside));
     outside.value = c.outside || "";
-    outside.onchange = () => { if (outside.value) c.outside = outside.value; else delete c.outside; this._commit(); };
+    outside.onchange = () => {
+      this._choose(c, "outside", "outside_humidity", outside.value);
+      if (!c.outside) delete c.outside;
+      this._commit();
+    };
 
     root.append(
       this._planPicker(),
@@ -706,6 +795,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
         this._field("Minimum temperature", text("min", "16", "number")),
         this._field("Maximum temperature", text("max", "28", "number"))),
       this._sensorField("Outside temperature", outside, c.outside),
+      ...this._humidityFields(sensors.humidity, text),
       this._field("Style", mode),
       ...(mode.value === "smooth" ? [this._field("Fade width (1 sharp, 20 very soft)", text("fade", "8", "number"))] : []),
     );
@@ -790,13 +880,47 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     this._commit(false);
   }
 
-  _picker(target, sensors) {
-    const select = el("select", {}, new Option("Choose a sensor", ""));
-    if (target.entity && !sensors.some(([id]) => id === target.entity)) select.append(new Option(target.entity, target.entity));
-    this._addChoices(select, sensors);
-    select.value = target.entity || "";
-    select.onchange = () => { target.entity = select.value; this._commit(); };
-    return this._sensorField("Temperature sensor", select, target.entity);
+  _select(target, field, choices, empty, onChange) {
+    const select = el("select", {}, new Option(empty, ""));
+    if (target[field] && !choices.some(([id]) => id === target[field])) select.append(new Option(target[field], target[field]));
+    this._addChoices(select, choices);
+    select.value = target[field] || "";
+    select.onchange = () => { onChange(select.value); this._commit(); };
+    return select;
+  }
+
+  _pickers(target, sensors) {
+    const fields = [this._sensorField("Temperature sensor",
+      this._select(target, "entity", sensors.temperature, "Choose a sensor", (id) => this._choose(target, "entity", "humidity", id)), target.entity)];
+    if (sensors.humidity.length || target.humidity) fields.push(this._humidityPicker("Humidity sensor (optional)", target, "humidity", sensors.humidity));
+    return fields;
+  }
+
+  _humidityPicker(label, target, field, choices) {
+    return this._sensorField(label, this._select(target, field, choices, "None", (id) => { if (id) target[field] = id; else delete target[field]; }), target[field]);
+  }
+
+  // Card-wide humidity settings, only when Home Assistant has humidity sensors.
+  _humidityFields(choices, text) {
+    const c = this._config;
+    const items = [...c.rooms, ...c.sensors];
+    const fields = [];
+    if (choices.length || c.outside_humidity) {
+      fields.push(this._humidityPicker("Outside humidity (optional)", c, "outside_humidity", choices));
+    }
+    const missing = items.filter((x) => x.entity && !x.humidity && this._twin(x.entity));
+    if (missing.length) {
+      const button = el("button", { type: "button", textContent: `Add humidity for ${missing.length} ${missing.length === 1 ? "sensor" : "sensors"}` });
+      button.onclick = () => { missing.forEach((x) => { x.humidity = this._twin(x.entity); }); this._commit(); };
+      fields.push(el("div", { className: "upload" }, button,
+        el("p", { textContent: "These temperature sensors also measure humidity. Adding it shows a switch on the card." })));
+    }
+    if (c.outside_humidity || items.some((x) => x.humidity)) {
+      fields.push(el("div", { className: "row" },
+        this._field("Minimum humidity", text("humidity_min", "30", "number")),
+        this._field("Maximum humidity", text("humidity_max", "70", "number"))));
+    }
+    return fields;
   }
 
   _extra(sensor, i, sensors) {
@@ -812,7 +936,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       : room ? `In ${room.name || "a room"}.` : "Outside the rooms, so it shows its reading but doesn't change the colours.";
     const box = el("fieldset", { className: active ? "active" : "" },
       el("legend", { textContent: sensor.name || `Extra sensor ${i + 1}` }),
-      this._field("Name", name), this._picker(sensor, sensors), el("p", { textContent: where }),
+      this._field("Name", name), ...this._pickers(sensor, sensors), el("p", { textContent: where }),
       ...(active ? [this._plan()] : []), el("div", { className: "buttons" }, place, remove));
     box.dataset.key = `sensor-${i}`;
     return box;
@@ -840,7 +964,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     buttons.append(remove);
     const box = el("fieldset", { className: active ? "active" : "" },
       el("legend", { textContent: room.name || `Room ${i + 1}` }),
-      this._field("Name", name), this._picker(room, sensors), ...(active ? [this._plan()] : []), buttons);
+      this._field("Name", name), ...this._pickers(room, sensors), ...(active ? [this._plan()] : []), buttons);
     box.dataset.key = `room-${i}`;
     return box;
   }
@@ -996,7 +1120,7 @@ if (!customElements.get("home-temperatures-heatmap-card")) {
   window.customCards.push({
     type: "home-temperatures-heatmap-card",
     name: "Home Temperatures Heatmap Card",
-    description: "Live room temperatures painted over your floor plan, with 24 hour playback.",
+    description: "Live room temperatures and humidity painted over your floor plan, with 24 hour playback.",
     preview: false,
   });
 }
