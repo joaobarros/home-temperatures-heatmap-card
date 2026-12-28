@@ -1,0 +1,846 @@
+/*
+ * Home Temperatures Heatmap Card for Home Assistant, v1.0.0
+ * Paints live room temperatures over a floor plan, with 24 hour playback.
+ */
+
+const COLOR_STOPS = [
+  [0.0, [44, 95, 184]],
+  [0.25, [98, 174, 219]],
+  [0.5, [246, 234, 168]],
+  [0.75, [240, 138, 60]],
+  [1.0, [196, 38, 46]],
+];
+const STEPS = 288; // 24 h in 5 minute steps
+const DAY = 86400;
+
+const LUT = Array.from({ length: 256 }, (_, i) => {
+  const t = i / 255;
+  let k = 1;
+  while (k < COLOR_STOPS.length - 1 && t > COLOR_STOPS[k][0]) k++;
+  const [t0, a] = COLOR_STOPS[k - 1];
+  const [t1, b] = COLOR_STOPS[k];
+  const f = (t - t0) / (t1 - t0);
+  return a.map((v, c) => Math.round(v + (b[c] - v) * f));
+});
+
+const num = (v) => {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+const TEXT = {
+  en: { in: "Interior", out: "Exterior", now: "Now", warmer: "warmer inside", cooler: "cooler inside", same: "Same as outside" },
+  pt: { in: "Interior", out: "Exterior", now: "Agora", warmer: "mais quente dentro", cooler: "mais fresco dentro", same: "Igual ao exterior" },
+};
+const words = (hass) => TEXT[(hass?.locale?.language || "en").slice(0, 2)] || TEXT.en;
+// Sensors report the temperature as their state, weather entities as an attribute.
+const reading = (state) => num(state?.entity_id?.startsWith("weather.") ? state.attributes.temperature : state?.state);
+const fire = (node, type, detail) =>
+  node.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const hasOutline = (room) => Array.isArray(room.points) && room.points.length >= 3;
+const contains = (points, x, y) => {
+  let inside = false;
+  for (let a = 0, b = points.length - 1; a < points.length; b = a++) {
+    const [ax, ay] = points[a], [bx, by] = points[b];
+    if ((ay > y) !== (by > y) && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) inside = !inside;
+  }
+  return inside;
+};
+const isPlaced = (sensor) => num(sensor.x) !== null && num(sensor.y) !== null;
+const roomAt = (rooms, sensor) =>
+  isPlaced(sensor) ? rooms.findIndex((r) => hasOutline(r) && contains(r.points, Number(sensor.x), Number(sensor.y))) : -1;
+const centre = (points) => {
+  let area = 0, x = 0, y = 0;
+  points.forEach(([x0, y0], i) => {
+    const [x1, y1] = points[(i + 1) % points.length];
+    const c = x0 * y1 - x1 * y0;
+    area += c; x += (x0 + x1) * c; y += (y0 + y1) * c;
+  });
+  if (Math.abs(area) < 1e-6) return points[0];
+  return [x / (3 * area), y / (3 * area)];
+};
+const labelPos = (room) => {
+  if (num(room.x) !== null && num(room.y) !== null) return [Number(room.x), Number(room.y)];
+  return hasOutline(room) ? centre(room.points) : [50, 50];
+};
+// Where the outside label goes: the user's spot, or the roomiest place outside the rooms (null if none).
+const outsidePos = (config) => {
+  if (num(config.outside_x) !== null && num(config.outside_y) !== null) return [Number(config.outside_x), Number(config.outside_y)];
+  const rooms = (config.rooms || []).filter(hasOutline);
+  let best = [50, 8], most = 0;
+  if (!rooms.length) return best;
+  for (let y = 4; y <= 96; y += 2) for (let x = 4; x <= 96; x += 2) {
+    if (rooms.some((r) => contains(r.points, x, y))) continue;
+    let gap = Math.min(x, 100 - x, y, 100 - y);
+    for (const { points } of rooms) points.forEach(([ax, ay], i) => {
+      const [bx, by] = points[(i + 1) % points.length];
+      const ex = bx - ax, ey = by - ay;
+      const t = Math.min(1, Math.max(0, ((x - ax) * ex + (y - ay) * ey) / (ex * ex + ey * ey || 1)));
+      gap = Math.min(gap, Math.hypot(ax + t * ex - x, ay + t * ey - y));
+    });
+    if (gap > most) { most = gap; best = [x, y]; }
+  }
+  return most >= 7 ? best : null; // too tight for a label
+};
+const round1 = (v) => Math.round(v * 10) / 10;
+
+/* ------------------------------------------------------------------ card */
+
+class HomeTemperaturesHeatmapCard extends HTMLElement {
+  static getConfigElement() { return document.createElement("home-temperatures-heatmap-card-editor"); }
+  static getStubConfig() { return { image: "", min: 16, max: 28, rooms: [] }; }
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._step = STEPS;
+  }
+
+  setConfig(config) {
+    for (const key of ["rooms", "sensors"]) {
+      if (config[key] && !Array.isArray(config[key])) throw new Error(`${key} must be a list`);
+    }
+    this._stop();
+    this._config = { mode: "smooth", show_names: true, history: true, ...config, rooms: config.rooms || [] };
+    // Rooms first, then the extra sensors placed on the plan. A room's temperature comes
+    // from its members: its own sensor plus any extra ones standing inside its outline.
+    const rooms = this._config.rooms;
+    this._items = [...rooms, ...(config.sensors || []).filter((x) => x.entity && isPlaced(x))];
+    this._members = rooms.map((r, i) => (r.entity ? [i] : []));
+    this._items.slice(rooms.length).forEach((x, k) => this._members[roomAt(rooms, x)]?.push(rooms.length + k));
+    this._history = null;
+    this._step = STEPS;
+    this._sig = null;
+    this._build();
+    this._update();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._update();
+  }
+
+  disconnectedCallback() { this._stop(); }
+  getCardSize() { return 6; }
+  getGridOptions() { return { columns: 12, min_columns: 6 }; }
+
+  _build() {
+    const c = this._config;
+    const root = this.shadowRoot;
+    root.replaceChildren(el("style", { textContent: CARD_CSS }));
+    const card = el("ha-card");
+    root.append(card);
+    if (c.title) card.append(el("h2", { textContent: c.title }));
+
+    if (!c.image) {
+      this._canvas = null;
+      card.append(el("p", { className: "msg", textContent: "Add your floor plan image in the card editor, for example /local/floorplan.png" }));
+      return;
+    }
+
+    this._summary = null;
+    if (c.outside) {
+      const part = () => { const b = el("b"), t = el("span"); return { b, t }; };
+      const inside = part(), outside = part(), diff = el("span", { className: "diff" });
+      const button = el("button", { type: "button" }, outside.b, outside.t);
+      button.onclick = () => fire(this, "hass-more-info", { entityId: c.outside });
+      card.append(el("div", { className: "summary" }, el("div", {}, inside.b, inside.t), button, diff));
+      this._summary = { inside, outside, diff };
+    }
+
+    this._canvas = el("canvas");
+    this._img = el("img", { alt: "Floor plan" });
+    this._stage = el("div", { className: "stage" }, this._img, this._canvas);
+    this._error = el("p", { className: "msg", hidden: true });
+    this._img.onload = () => {
+      this._error.hidden = true;
+      const w = this._img.naturalWidth || 1000;
+      const h = this._img.naturalHeight || 700;
+      const s = 1000 / Math.max(w, h);
+      this._canvas.width = Math.round(w * s);
+      this._canvas.height = Math.round(h * s);
+      this._sig = null;
+      this._update();
+    };
+    this._img.onerror = () => {
+      this._error.hidden = false;
+      this._error.textContent = `Couldn't load the floor plan from ${c.image}`;
+    };
+    this._img.src = c.image;
+
+    this._labels = this._items.map((room, i) => {
+      const [x, y] = labelPos(room);
+      const value = el("b");
+      const name = el("span");
+      const label = el("button", { className: i < c.rooms.length ? "label" : "label extra", type: "button" }, value);
+      if (c.show_names) label.append(name);
+      label.style.left = `${x}%`;
+      label.style.top = `${y}%`;
+      label.onclick = () => room.entity && fire(this, "hass-more-info", { entityId: room.entity });
+      this._stage.append(label);
+      return { label, value, name };
+    });
+    const spot = this._summary && outsidePos(c);
+    if (spot) {
+      const value = el("b"), name = el("span");
+      const label = el("button", { className: "label", type: "button" }, value, name);
+      const [x, y] = spot;
+      label.style.left = `${x}%`;
+      label.style.top = `${y}%`;
+      label.onclick = () => fire(this, "hass-more-info", { entityId: c.outside });
+      this._stage.append(label);
+      this._summary.label = { value, name };
+    }
+    card.append(this._stage, this._error);
+
+    this._lo = el("span");
+    this._hi = el("span");
+    const ramp = el("i");
+    ramp.style.background = `linear-gradient(90deg, ${COLOR_STOPS.map(([t, rgb]) => `rgb(${rgb}) ${t * 100}%`).join(",")})`;
+    card.append(el("div", { className: "legend" }, this._lo, ramp, this._hi));
+
+    if (c.history) {
+      this._play = el("button", { className: "play", type: "button", textContent: "▶" });
+      this._play.setAttribute("aria-label", "Play the last 24 hours");
+      this._play.onclick = () => (this._timer ? this._stop() : this._start());
+      this._range = el("input", { type: "range", min: 0, max: STEPS, value: STEPS });
+      this._range.setAttribute("aria-label", "Time, last 24 hours");
+      this._range.oninput = () => { this._stop(); this._seek(Number(this._range.value)); };
+      this._time = el("output", { textContent: "Now" });
+      card.append(el("div", { className: "time" }, this._play, this._range, this._time));
+    }
+  }
+
+  /* history */
+
+  async _loadHistory() {
+    const now = Date.now() / 1000;
+    if (this._history && now - this._history.end < 300) return true;
+    if (this._loading) return this._loading;
+    const config = this._config;
+    const ids = [...new Set([...this._items.map((r) => r.entity), config.outside].filter((id) => id?.startsWith("sensor.")))];
+    if (!ids.length) return false;
+    this._time.textContent = "Loading…";
+    this._loading = this._hass.callWS({
+      type: "history/history_during_period",
+      start_time: new Date((now - DAY) * 1000).toISOString(),
+      end_time: new Date(now * 1000).toISOString(),
+      entity_ids: ids,
+      minimal_response: true,
+      no_attributes: true,
+      significant_changes_only: false,
+    }).then((data) => {
+      if (config !== this._config) return false;
+      this._history = { end: now, data };
+      return true;
+    }).catch(() => {
+      if (config === this._config) this._time.textContent = "No history";
+      return false;
+    }).finally(() => { this._loading = null; });
+    return this._loading;
+  }
+
+  async _seek(step) {
+    this._wanted = step;
+    if (step < STEPS && !(await this._loadHistory())) {
+      this._stop();
+      this._step = STEPS;
+      if (this._range) this._range.value = STEPS;
+      this._update();
+      return;
+    }
+    if (this._wanted !== step) return; // a newer seek replaced this one
+    this._step = step;
+    this._range.value = step;
+    if (step >= STEPS) {
+      this._time.textContent = words(this._hass).now;
+    } else {
+      const d = new Date(this._timeAt(step) * 1000);
+      this._time.textContent = d.toLocaleString(this._hass.locale?.language, { weekday: "short", hour: "2-digit", minute: "2-digit" });
+    }
+    this._update();
+  }
+
+  _timeAt(step) { return this._history.end - DAY + (step / STEPS) * DAY; }
+
+  async _start() {
+    const config = this._config;
+    if (!(await this._loadHistory()) || config !== this._config || this._timer || !this.isConnected) return;
+    let step = this._step >= STEPS ? 0 : this._step;
+    this._play.textContent = "❚❚";
+    this._play.setAttribute("aria-label", "Pause");
+    this._timer = setInterval(() => {
+      this._seek(step);
+      if (step >= STEPS) this._stop();
+      step += 1;
+    }, 50);
+  }
+
+  _stop() {
+    clearInterval(this._timer);
+    this._timer = null;
+    if (this._play) {
+      this._play.textContent = "▶";
+      this._play.setAttribute("aria-label", "Play the last 24 hours");
+    }
+  }
+
+  /* drawing */
+
+  _value(entity) {
+    if (!entity) return null;
+    if (this._step >= STEPS || !this._history) return reading(this._hass.states[entity]);
+    const rows = this._history.data[entity] || [];
+    const t = this._timeAt(this._step);
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((rows[mid].lu ?? rows[mid].lc) <= t) lo = mid + 1; else hi = mid;
+    }
+    return lo ? num(rows[lo - 1].s) : null;
+  }
+
+  _update() {
+    if (!this._hass || !this._config || !this._canvas) return;
+    const c = this._config;
+    const items = this._items;
+    const values = items.map((r) => this._value(r.entity));
+    const outside = this._value(c.outside);
+    const states = items.map((r) => this._hass.states[r.entity]);
+    const unit = states.map((s) => s?.attributes?.unit_of_measurement).find(Boolean) || "°C";
+    const names = items.map((r, i) => r.name || states[i]?.attributes?.friendly_name || r.entity || "No sensor");
+    const sig = JSON.stringify([values, outside, unit, names, this._hass.locale?.language]);
+    if (sig === this._sig) return; // most Home Assistant updates are about other entities
+    this._sig = sig;
+
+    const f = unit.includes("F");
+    const min = num(c.min) ?? (f ? 61 : 16);
+    let max = num(c.max) ?? (f ? 82 : 28);
+    if (max <= min) max = min + 1;
+    this._lo.textContent = `${min}°`;
+    this._hi.textContent = `${max}°`;
+    const lang = this._hass.locale?.language;
+    const roomValues = this._members.map((list) => {
+      const live = list.map((k) => values[k]).filter((v) => v !== null);
+      return live.length ? live.reduce((a, b) => a + b, 0) / live.length : null;
+    });
+    const deg = (v) => (v === null ? "–" : `${v.toLocaleString(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}°`);
+    const w = words(this._hass);
+    if (this._time && this._step >= STEPS && !this._loading) this._time.textContent = w.now;
+    if (this._summary) {
+      const known = (c.rooms.some(hasOutline) ? roomValues : values).filter((v) => v !== null);
+      const inside = known.length ? round1(known.reduce((a, b) => a + b, 0) / known.length) : null;
+      const { inside: i, outside: o, diff, label } = this._summary;
+      if (label) { label.value.textContent = deg(outside); label.name.textContent = w.out; }
+      i.b.textContent = deg(inside); i.t.textContent = w.in;
+      o.b.textContent = deg(outside); o.t.textContent = w.out;
+      const d = inside === null || outside === null ? null : round1(inside - round1(outside));
+      diff.textContent = d === null ? "" : d === 0 ? w.same : `${deg(Math.abs(d))} ${d > 0 ? w.warmer : w.cooler}`;
+    }
+    this._labels.forEach(({ label, value, name }, i) => {
+      const v = values[i];
+      value.textContent = deg(v);
+      name.textContent = names[i];
+      label.title = v === null ? `${names[i]}: no reading` : `${names[i]}: ${v} ${unit}`;
+      label.classList.toggle("off", v === null);
+      label.hidden = !items[i].entity && items.some((r) => r.entity);
+    });
+    this._paint(values, roomValues, min, max, outside);
+  }
+
+  _paint(values, roomValues, min, max, outside) {
+    const { width: W, height: H } = this._canvas;
+    const ctx = this._canvas.getContext("2d");
+    ctx.clearRect(0, 0, W, H);
+    const rooms = this._config.rooms;
+    const color = (v) => LUT[Math.round(Math.min(1, Math.max(0, (v - min) / (max - min))) * 255)];
+    const sensors = this._items
+      .map((r, i) => { const [x, y] = labelPos(r); return { i, v: values[i], x: (x / 100) * W, y: (y / 100) * H }; })
+      .filter((s) => s.v !== null);
+
+    if (!rooms.some(hasOutline)) {
+      if (sensors.length) this._gradient(ctx, W, H, values, color, this._pointWeights(sensors, W, H));
+      return;
+    }
+    const trace = (room) => {
+      ctx.beginPath();
+      room.points.forEach(([x, y], k) => ctx[k ? "lineTo" : "moveTo"]((x / 100) * W, (y / 100) * H));
+      ctx.closePath();
+    };
+    const live = rooms.map((r, i) => i).filter((i) => hasOutline(rooms[i]) && roomValues[i] !== null);
+    const smooth = this._config.mode !== "rooms";
+    // Rooms with no sensor chosen borrow their colour from the rooms around them, or stay white.
+    const borrowed = rooms.map((r, i) => i).filter((i) => hasOutline(rooms[i]) && !this._members[i].length);
+    for (const i of [...live, ...borrowed]) {
+      trace(rooms[i]);
+      ctx.fillStyle = ctx.strokeStyle = roomValues[i] === null ? "#fff" : `rgb(${color(roomValues[i])})`;
+      ctx.fill();
+      if (smooth) { ctx.lineWidth = 2; ctx.stroke(); } // close hairline gaps between rooms
+    }
+    if (smooth && live.length) {
+      ctx.globalCompositeOperation = "source-in"; // keep the gradient inside the rooms
+      this._gradient(ctx, W, H, values, color, this._roomWeights(W, H));
+      ctx.globalCompositeOperation = "source-over";
+    }
+    rooms.forEach((room, i) => {
+      if (!hasOutline(room) || !this._members[i].length || roomValues[i] !== null) return;
+      const xs = room.points.map((q) => (q[0] / 100) * W), ys = room.points.map((q) => (q[1] / 100) * H);
+      ctx.save();
+      trace(room);
+      ctx.clip();
+      this._hatch(ctx, [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+      ctx.restore();
+    });
+    if (outside !== null) { // everything the rooms don't cover is outdoors
+      ctx.globalCompositeOperation = "destination-over";
+      ctx.fillStyle = `rgba(${color(outside)},.68)`;
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  _cells(W, H) { return [Math.ceil(W / 8), Math.ceil(H / 8)]; }
+
+  _near(x, y, W, H, power) {
+    const [w, h] = this._cells(W, H);
+    const out = new Float32Array(w * h);
+    for (let j = 0, p = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const d2 = (((i + 0.5) / w) * W - x) ** 2 + (((j + 0.5) / h) * H - y) ** 2 + 400;
+      out[p++] = (400 / d2) ** power;
+    }
+    return out;
+  }
+
+  // No outlines: weight each sensor by how close it is.
+  _pointWeights(sensors, W, H) {
+    return sensors.map((s) => ({ out: this._near(s.x, s.y, W, H, 2), members: [{ k: s.i }] }));
+  }
+
+  // Outlined rooms: weight by distance to the room's edge (negative inside). Two
+  // neighbours weigh the same at their shared wall, so the colours meet halfway there.
+  _roomWeights(W, H) {
+    if (this._weights?.config === this._config && this._weights.W === W && this._weights.H === H) return this._weights.list;
+    const [w, h] = this._cells(W, H);
+    const fade = Math.max(1, num(this._config.fade) ?? 8) / 100 * Math.max(W, H);
+    const list = this._config.rooms.flatMap((room, i) => {
+      if (!hasOutline(room)) return [];
+      const pts = room.points.map(([x, y]) => [(x / 100) * W, (y / 100) * H]);
+      const out = new Float32Array(w * h);
+      for (let j = 0, p = 0; j < h; j++) for (let k = 0; k < w; k++) {
+        const x = ((k + 0.5) / w) * W, y = ((j + 0.5) / h) * H;
+        let best = Infinity, inside = false;
+        for (let a = 0, b = pts.length - 1; a < pts.length; b = a++) {
+          const [ax, ay] = pts[a], [bx, by] = pts[b];
+          const ex = bx - ax, ey = by - ay;
+          const t = Math.min(1, Math.max(0, ((x - ax) * ex + (y - ay) * ey) / (ex * ex + ey * ey || 1)));
+          best = Math.min(best, (ax + t * ex - x) ** 2 + (ay + t * ey - y) ** 2);
+          if ((ay > y) !== (by > y) && x < (ex * (y - ay)) / ey + ax) inside = !inside;
+        }
+        out[p++] = Math.exp((inside ? 1 : -1) * Math.sqrt(best) / fade);
+      }
+      const list = this._members[i];
+      const members = list.map((k) => {
+        if (list.length === 1) return { k };
+        const [x, y] = labelPos(this._items[k]); // several sensors: the temperature varies inside the room
+        return { k, near: this._near((x / 100) * W, (y / 100) * H, W, H, 1.5) };
+      });
+      return [{ out, members }];
+    });
+    this._weights = { config: this._config, W, H, list };
+    return list;
+  }
+
+  _gradient(ctx, W, H, values, color, weights) {
+    const [w, h] = this._cells(W, H);
+    const active = weights
+      .map(({ out, members }) => ({ out, live: members.filter(({ k }) => values[k] !== null) }))
+      .filter(({ live }) => live.length);
+    const small = this._small || (this._small = document.createElement("canvas"));
+    small.width = w; small.height = h;
+    const sctx = small.getContext("2d");
+    const data = sctx.createImageData(w, h);
+    for (let p = 0; p < w * h; p++) {
+      let sum = 0, total = 0;
+      for (const { out, live } of active) {
+        let v = values[live[0].k];
+        if (live.length > 1) {
+          let a = 0, b = 0;
+          for (const { k, near } of live) { a += near[p] * values[k]; b += near[p]; }
+          v = a / b;
+        }
+        sum += out[p] * v; total += out[p];
+      }
+      const rgb = color(sum / total);
+      data.data.set([rgb[0], rgb[1], rgb[2], 255], p * 4);
+    }
+    sctx.putImageData(data, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(small, 0, 0, W, H);
+  }
+
+  _hatch(ctx, [x0, y0, x1, y1]) {
+    ctx.fillStyle = "#e4e4e4";
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.strokeStyle = "#c2c2c2";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let x = x0 - (y1 - y0); x < x1; x += 16) { ctx.moveTo(x, y1); ctx.lineTo(x + (y1 - y0), y0); }
+    ctx.stroke();
+  }
+}
+
+const CARD_CSS = `
+  :host { display: block; }
+  ha-card { display: block; padding: 12px; overflow: hidden; color: var(--primary-text-color); }
+  h2 { margin: 2px 4px 12px; font-size: 1.15rem; font-weight: 500; }
+  .summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; margin: 0 4px 12px; font-size: .9rem; color: var(--secondary-text-color); }
+  .summary b { margin-right: 6px; font-size: 1.5rem; font-weight: 600; color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
+  .summary button { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+  .summary .diff { margin-left: auto; }
+  .msg { margin: 12px 4px; color: var(--secondary-text-color); overflow-wrap: anywhere; }
+  .stage { position: relative; isolation: isolate; container-type: inline-size; background: #fff; border-radius: 8px; overflow: hidden; }
+  img { display: block; width: 100%; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; mix-blend-mode: multiply; opacity: .88; pointer-events: none; }
+  .label { position: absolute; width: max-content; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center;
+    padding: .25em .55em; border: 0; border-radius: .55em; background: rgba(255,255,255,.88); color: #1c1f24;
+    font: inherit; font-size: clamp(10px, 2.1cqw, 16px); line-height: 1.2; cursor: pointer; }
+  @container (max-width: 450px) { .label { padding: .15em .3em; } }
+  .label.extra { font-size: clamp(9px, 1.8cqw, 14px); }
+  .label b { font-size: 1.25em; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .label span { max-width: 9em; text-align: center; color: #4a4f57; }
+  .label[hidden] { display: none; }
+  .label.off { color: #6a6f77; }
+  .label:focus-visible, .summary button:focus-visible, .play:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .legend, .time { display: flex; align-items: center; gap: 10px; margin: 12px 4px 0; font-size: .85rem;
+    color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+  .legend i { flex: 1; height: 8px; border-radius: 4px; }
+  .time input { flex: 1; min-width: 0; accent-color: var(--primary-color); }
+  .time output { min-width: 5.6em; text-align: right; }
+  .play { width: 40px; height: 40px; border: 0; border-radius: 50%; background: var(--secondary-background-color, #eee);
+    color: inherit; font-size: 13px; cursor: pointer; }
+`;
+
+/* ---------------------------------------------------------------- editor */
+
+class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._active = -1; // room being outlined
+    this._placing = -1; // extra sensor being placed
+  }
+
+  setConfig(config) {
+    const next = JSON.stringify(config);
+    if (next === this._last) return; // our own change coming back
+    this._last = next;
+    this._config = JSON.parse(next);
+    if (!Array.isArray(this._config.rooms)) this._config.rooms = [];
+    if (!Array.isArray(this._config.sensors)) this._config.sensors = [];
+    if (this._active >= this._config.rooms.length) this._active = -1;
+    if (this._placing >= this._config.sensors.length) this._placing = -1;
+    this._render();
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (first) this._render();
+  }
+
+  _commit(render = true) {
+    const { sensors, ...rest } = this._config;
+    this._last = JSON.stringify(sensors.length ? { ...rest, sensors } : rest);
+    fire(this, "config-changed", { config: JSON.parse(this._last) });
+    if (render) this._render();
+  }
+
+  _sensors() {
+    return Object.values(this._hass.states)
+      .filter((s) => s.entity_id.startsWith("sensor.") &&
+        (s.attributes.device_class === "temperature" || /^°[CF]$/.test(s.attributes.unit_of_measurement || "")))
+      .map((s) => [s.entity_id, s.attributes.friendly_name || s.entity_id])
+      .sort((a, b) => a[1].localeCompare(b[1]));
+  }
+
+  _field(label, input) { return el("label", {}, el("span", { textContent: label }), input); }
+
+  _render() {
+    if (!this._config || !this._hass) return;
+    const c = this._config;
+    const root = this.shadowRoot;
+    root.replaceChildren(el("style", { textContent: EDITOR_CSS }));
+
+    const text = (key, placeholder, type = "text") => {
+      const input = el("input", { type, value: c[key] ?? "", placeholder });
+      input.onchange = () => {
+        const v = type === "number" ? num(input.value) : input.value.trim();
+        if (v === null || v === "") delete c[key]; else c[key] = v;
+        this._commit();
+      };
+      return input;
+    };
+    const mode = el("select", {}, new Option("Fade between rooms", "smooth"), new Option("One colour per room", "rooms"));
+    mode.value = c.mode || "smooth";
+    mode.onchange = () => { c.mode = mode.value; this._commit(); };
+
+    const sensors = this._sensors();
+    const outside = el("select", {}, new Option("Don't show", ""));
+    const weather = Object.values(this._hass.states).filter((s) => s.entity_id.startsWith("weather."))
+      .map((s) => [s.entity_id, `${s.attributes.friendly_name || s.entity_id}, live only`]);
+    const choices = [...sensors, ...weather];
+    if (c.outside && !choices.some(([id]) => id === c.outside)) choices.push([c.outside, c.outside]);
+    choices.forEach(([id, name]) => outside.append(new Option(`${name} (${id})`, id)));
+    outside.value = c.outside || "";
+    outside.onchange = () => { if (outside.value) c.outside = outside.value; else delete c.outside; this._commit(); };
+
+    root.append(
+      this._field("Floor plan image", text("image", "/local/floorplan.png")),
+      this._field("Title (optional)", text("title", "")),
+      el("div", { className: "row" },
+        this._field("Minimum temperature", text("min", "16", "number")),
+        this._field("Maximum temperature", text("max", "28", "number"))),
+      this._field("Outside temperature", outside),
+      this._field("Style", mode),
+      ...(mode.value === "smooth" ? [this._field("Fade width (1 sharp, 20 very soft)", text("fade", "8", "number"))] : []),
+    );
+
+    if (c.image) root.append(this._plan());
+
+    c.rooms.forEach((room, i) => root.append(this._room(room, i, sensors)));
+    const add = el("button", { type: "button", className: "main", textContent: "Add room" });
+    add.onclick = () => {
+      c.rooms.push({ entity: "", name: "" });
+      this._active = c.image ? c.rooms.length - 1 : -1;
+      this._placing = -1;
+      this._commit();
+      this._showPlan();
+    };
+    root.append(add);
+
+    root.append(el("h3", { textContent: "Extra sensors" }),
+      el("p", { textContent: "For a second sensor in a room, or one in a specific spot. The colours in that room then vary between its sensors." }));
+    c.sensors.forEach((sensor, i) => root.append(this._extra(sensor, i, sensors)));
+    const more = el("button", { type: "button", className: "main", textContent: "Add sensor", disabled: !c.image });
+    more.onclick = () => {
+      c.sensors.push({ entity: "", name: "" });
+      this._placing = c.sensors.length - 1;
+      this._active = -1;
+      this._commit();
+      this._showPlan();
+    };
+    root.append(more);
+  }
+
+  _showPlan() { this.shadowRoot.querySelector(".stage")?.scrollIntoView({ block: "center", behavior: "smooth" }); }
+
+  _picker(target, sensors) {
+    const select = el("select", {}, new Option("Choose a sensor", ""));
+    if (target.entity && !sensors.some(([id]) => id === target.entity)) select.append(new Option(target.entity, target.entity));
+    sensors.forEach(([id, name]) => select.append(new Option(`${name} (${id})`, id)));
+    select.value = target.entity || "";
+    select.onchange = () => { target.entity = select.value; this._commit(); };
+    return this._field("Temperature sensor", select);
+  }
+
+  _extra(sensor, i, sensors) {
+    const active = this._placing === i;
+    const room = this._config.rooms[roomAt(this._config.rooms, sensor)];
+    const name = el("input", { type: "text", value: sensor.name || "", placeholder: "By the window" });
+    name.onchange = () => { sensor.name = name.value.trim(); this._commit(); };
+    const place = el("button", { type: "button", className: active ? "main" : "", textContent: active ? "Cancel" : isPlaced(sensor) ? "Move" : "Place on plan" });
+    place.onclick = () => { this._placing = active ? -1 : i; this._active = -1; this._render(); if (!active) this._showPlan(); };
+    const remove = el("button", { type: "button", className: "danger", textContent: "Remove" });
+    remove.onclick = () => { this._config.sensors.splice(i, 1); this._placing = -1; this._commit(); };
+    const where = !isPlaced(sensor) ? "Not on the plan yet."
+      : room ? `In ${room.name || "a room"}.` : "Outside the rooms, so it shows its reading but doesn't change the colours.";
+    return el("fieldset", { className: active ? "active" : "" },
+      el("legend", { textContent: sensor.name || `Extra sensor ${i + 1}` }),
+      this._field("Name", name), this._picker(sensor, sensors), el("p", { textContent: where }),
+      el("div", { className: "buttons" }, place, remove));
+  }
+
+  _room(room, i, sensors) {
+    const name = el("input", { type: "text", value: room.name || "", placeholder: "Living room" });
+    name.onchange = () => { room.name = name.value.trim(); this._commit(); };
+
+    const active = this._active === i;
+    const draw = el("button", { type: "button", textContent: active ? "Done" : hasOutline(room) ? "Edit outline" : "Draw outline" });
+    draw.className = active ? "main" : "";
+    draw.disabled = !this._config.image;
+    draw.onclick = () => { this._active = active ? -1 : i; this._placing = -1; this._render(); if (!active) this._showPlan(); };
+    const buttons = el("div", { className: "buttons" }, draw);
+    if (active && room.points?.length) {
+      const undo = el("button", { type: "button", textContent: "Undo corner" });
+      undo.onclick = () => { room.points.pop(); this._recentre(room); this._commit(); };
+      const clear = el("button", { type: "button", textContent: "Clear" });
+      clear.onclick = () => { delete room.points; this._recentre(room); this._commit(); };
+      buttons.append(undo, clear);
+    }
+    const remove = el("button", { type: "button", className: "danger", textContent: "Remove" });
+    remove.onclick = () => { this._config.rooms.splice(i, 1); this._active = -1; this._commit(); };
+    buttons.append(remove);
+    return el("fieldset", { className: active ? "active" : "" },
+      el("legend", { textContent: room.name || `Room ${i + 1}` }),
+      this._field("Name", name), this._picker(room, sensors), buttons);
+  }
+
+  _recentre(room) {
+    if (!hasOutline(room)) { delete room.x; delete room.y; return; }
+    const [x, y] = centre(room.points);
+    room.x = round1(x); room.y = round1(y);
+  }
+
+  _snap(room, x, y, skip = -1) {
+    const near = 1.5;
+    for (const other of this._config.rooms) {
+      if (other === room) continue;
+      for (const [px, py] of other.points || []) {
+        if (Math.abs(px - x) < near && Math.abs(py - y) < near) return [px, py];
+      }
+    }
+    (room.points || []).forEach(([px, py], k) => { // straighten walls
+      if (k === skip) return;
+      if (Math.abs(px - x) < near) x = px;
+      if (Math.abs(py - y) < near) y = py;
+    });
+    return [round1(x), round1(y)];
+  }
+
+  _plan() {
+    const c = this._config;
+    const room = c.rooms[this._active];
+    const placing = c.sensors[this._placing];
+    if (this._img?.dataset.src !== c.image) { // keep one image so redrawing doesn't flicker
+      this._img = el("img", { src: c.image, alt: "Floor plan", draggable: false });
+      this._img.dataset.src = c.image;
+    }
+    const stage = el("div", { className: `stage${room || placing ? " drawing" : ""}` }, this._img);
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 100 100");
+    svg.setAttribute("preserveAspectRatio", "none");
+    const shapes = c.rooms.map((r, i) => {
+      const shape = document.createElementNS(NS, "polygon");
+      shape.setAttribute("points", (r.points || []).map((p) => p.join(",")).join(" "));
+      if (i === this._active) shape.setAttribute("class", "active");
+      svg.append(shape);
+      return shape;
+    });
+    stage.append(svg);
+
+    const at = (e) => {
+      const b = stage.getBoundingClientRect();
+      const pc = (v) => Math.min(100, Math.max(0, v * 100));
+      return [pc((e.clientX - b.left) / b.width), pc((e.clientY - b.top) / b.height)];
+    };
+    const draggable = (node, move) => {
+      node.onclick = (e) => e.stopPropagation();
+      node.onpointerdown = (e) => {
+        e.preventDefault();
+        node.setPointerCapture(e.pointerId);
+        let moved = false;
+        node.onpointermove = (ev) => {
+          moved = true;
+          const [x, y] = move(...at(ev));
+          node.style.left = `${x}%`; node.style.top = `${y}%`;
+        };
+        node.onpointerup = node.onpointercancel = () => {
+          node.onpointermove = node.onpointerup = node.onpointercancel = null;
+          if (moved) this._commit();
+        };
+      };
+    };
+
+    if (room) {
+      (room.points || []).forEach(([x, y], k) => {
+        const dot = el("div", { className: "dot" });
+        dot.style.left = `${x}%`; dot.style.top = `${y}%`;
+        draggable(dot, (nx, ny) => {
+          room.points[k] = this._snap(room, nx, ny, k);
+          this._recentre(room);
+          shapes[this._active].setAttribute("points", room.points.map((p) => p.join(",")).join(" "));
+          return room.points[k];
+        });
+        stage.append(dot);
+      });
+      stage.onclick = (e) => {
+        room.points = [...(room.points || []), this._snap(room, ...at(e))];
+        this._recentre(room);
+        this._commit();
+      };
+    } else {
+      const addTag = (r, text, className, [x, y] = labelPos(r), save = (nx, ny) => { r.x = nx; r.y = ny; }) => {
+        const tag = el("div", { className, textContent: text });
+        tag.style.left = `${x}%`; tag.style.top = `${y}%`;
+        if (placing) tag.style.pointerEvents = "none"; // let the tap reach the plan
+        else draggable(tag, (nx, ny) => { const at = [round1(nx), round1(ny)]; save(...at); return at; });
+        stage.append(tag);
+      };
+      c.rooms.forEach((r, i) => addTag(r, r.name || `Room ${i + 1}`, "tag"));
+      c.sensors.forEach((x, i) => isPlaced(x) && addTag(x, x.name || `Extra sensor ${i + 1}`, "tag extra"));
+      if (c.outside) {
+        addTag(null, words(this._hass).out, "tag", outsidePos(c) || [50, 4], (nx, ny) => { c.outside_x = nx; c.outside_y = ny; });
+      }
+      if (placing) {
+        stage.onclick = (e) => {
+          [placing.x, placing.y] = at(e).map(round1);
+          this._placing = -1;
+          this._commit();
+        };
+      }
+    }
+    const hint = placing ? `Tap where ${placing.name || "the sensor"} is.` : room
+      ? `Tap each corner of ${room.name || "the room"} in order. Drag a corner to adjust it.`
+      : c.rooms.length ? "Drag a label to where its sensor is." : "Add a room to start outlining it.";
+    return el("div", {}, stage, el("p", { textContent: hint }));
+  }
+}
+
+const EDITOR_CSS = `
+  :host { display: grid; gap: 14px; color: var(--primary-text-color); }
+  label { display: grid; gap: 4px; flex: 1; min-width: 0; }
+  label span, p { font-size: .85rem; color: var(--secondary-text-color); margin: 0; }
+  p { margin-top: 6px; }
+  input, select { box-sizing: border-box; width: 100%; min-height: 42px; padding: 8px 10px; font: inherit; font-size: 16px; color: inherit;
+    background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #ccc); border-radius: 6px; }
+  .row, .buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+  fieldset { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--divider-color, #ccc); border-radius: 8px; }
+  fieldset.active { border-color: var(--primary-color); }
+  legend { padding: 0 6px; font-weight: 500; }
+  button { min-height: 40px; padding: 0 14px; font: inherit; color: inherit; cursor: pointer;
+    background: var(--secondary-background-color, #eee); border: 0; border-radius: 6px; }
+  button.main { background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
+  button.danger { margin-left: auto; color: var(--error-color, #c62828); }
+  button:disabled { opacity: .5; cursor: default; }
+  .stage { position: relative; background: #fff; border-radius: 6px; overflow: hidden; user-select: none; -webkit-user-select: none; }
+  .drawing { cursor: crosshair; }
+  img { display: block; width: 100%; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  polygon { fill: rgba(90,100,115,.14); stroke: #5a6473; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  polygon.active { fill: rgba(3,140,220,.22); stroke: #0277bd; stroke-width: 2.5; }
+  .dot, .tag { position: absolute; transform: translate(-50%, -50%); touch-action: none; cursor: grab; }
+  .dot { width: 28px; height: 28px; }
+  .dot::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: #0277bd; border: 2px solid #fff; }
+  .tag.extra { background: #0277bd; color: #fff; border-color: #0277bd; z-index: 1; }
+  h3 { margin: 10px 0 -6px; font-size: 1.05rem; font-weight: 500; }
+  .tag { padding: 4px 8px; font-size: 12px; background: #fff; color: #1c1f24; border: 1px solid #5a6473; border-radius: 6px; white-space: nowrap; }
+`;
+
+if (!customElements.get("home-temperatures-heatmap-card")) {
+  customElements.define("home-temperatures-heatmap-card", HomeTemperaturesHeatmapCard);
+  customElements.define("home-temperatures-heatmap-card-editor", HomeTemperaturesHeatmapCardEditor);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "home-temperatures-heatmap-card",
+    name: "Home Temperatures Heatmap Card",
+    description: "Live room temperatures painted over your floor plan, with 24 hour playback.",
+    preview: false,
+  });
+}
