@@ -1,5 +1,5 @@
 /*
- * Home Temperatures Heatmap Card for Home Assistant, v1.0.0
+ * Home Temperatures Heatmap Card for Home Assistant, v1.1.0
  * Paints live room temperatures over a floor plan, with 24 hour playback.
  */
 
@@ -87,6 +87,37 @@ const outsidePos = (config) => {
   }
   return most >= 7 ? best : null; // too tight for a label
 };
+const MAX_UPLOAD = 10 * 1024 * 1024; // Home Assistant's own limit
+
+// Home Assistant stores PNG, JPEG and GIF up to 10 MB. Redraw anything else (SVG, WebP, huge photos).
+const prepareImage = async (file) => {
+  if (["image/png", "image/jpeg", "image/gif"].includes(file.type) && file.size < MAX_UPLOAD * 0.95) return file;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise((ok, fail) => {
+      img.onload = ok;
+      img.onerror = () => fail(new Error("This file can't be read as an image. Try a PNG or JPEG."));
+      img.src = url;
+    });
+    const w = img.naturalWidth || 1600, h = img.naturalHeight || 1200;
+    const vector = file.type === "image/svg+xml";
+    const scale = vector ? 2000 / Math.max(w, h) : Math.min(1, 2400 / Math.max(w, h));
+    const canvas = el("canvas", { width: Math.round(w * scale), height: Math.round(h * scale) });
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const save = (type) => new Promise((ok) => canvas.toBlob(ok, type, 0.92));
+    let blob = await save("image/png");
+    if (!blob || blob.size > MAX_UPLOAD * 0.95) blob = await save("image/jpeg");
+    if (!blob) throw new Error("This image couldn't be converted. Try a PNG or JPEG.");
+    const name = file.name.replace(/\.[^.]*$/, "") || "floorplan";
+    return new File([blob], `${name}.${blob.type === "image/png" ? "png" : "jpg"}`, { type: blob.type });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+};
 const round1 = (v) => Math.round(v * 10) / 10;
 
 /* ------------------------------------------------------------------ card */
@@ -139,7 +170,7 @@ class HomeTemperaturesHeatmapCard extends HTMLElement {
 
     if (!c.image) {
       this._canvas = null;
-      card.append(el("p", { className: "msg", textContent: "Add your floor plan image in the card editor, for example /local/floorplan.png" }));
+      card.append(el("p", { className: "msg", textContent: "Upload your floor plan in the card editor to get started." }));
       return;
     }
 
@@ -601,7 +632,8 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     outside.onchange = () => { if (outside.value) c.outside = outside.value; else delete c.outside; this._commit(); };
 
     root.append(
-      this._field("Floor plan image", text("image", "/local/floorplan.png")),
+      this._planPicker(),
+      this._field("Or use an image address", text("image", "/local/floorplan.png")),
       this._field("Title (optional)", text("title", "")),
       el("div", { className: "row" },
         this._field("Minimum temperature", text("min", "16", "number")),
@@ -636,6 +668,43 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       this._showPlan();
     };
     root.append(more);
+  }
+
+  _planPicker() {
+    const { busy, error } = this._upload || {};
+    const input = el("input", { type: "file", accept: "image/*", hidden: true });
+    input.setAttribute("aria-label", "Floor plan file");
+    input.onchange = () => input.files[0] && this._uploadPlan(input.files[0]);
+    const button = el("button", {
+      type: "button", className: this._config.image ? "" : "main", disabled: !!busy,
+      textContent: busy ? "Uploading…" : this._config.image ? "Replace floor plan" : "Upload floor plan",
+    });
+    button.onclick = () => input.click();
+    const box = el("div", { className: "upload" }, button, input);
+    const note = el("p", { textContent: error || "PNG, JPEG or SVG. A plan with a white background works best." });
+    if (error) { note.className = "error"; note.setAttribute("role", "alert"); }
+    box.append(note);
+    return box;
+  }
+
+  async _uploadPlan(file) {
+    this._upload = { busy: true };
+    this._render();
+    try {
+      const body = new FormData();
+      body.append("file", await prepareImage(file));
+      const response = await this._hass.fetchWithAuth("/api/image/upload", { method: "POST", body });
+      if (response.status === 413) throw new Error("This image is too large. The limit is 10 MB.");
+      if (!response.ok) throw new Error("Home Assistant didn't accept this image. Try a PNG or JPEG.");
+      const { id } = await response.json();
+      this._upload = null;
+      this._config.image = `/api/image/serve/${id}/original`;
+      this._commit();
+    } catch (err) {
+      const offline = err instanceof TypeError;
+      this._upload = { error: offline ? "The upload didn't reach Home Assistant. Check your connection and try again." : err.message };
+      this._render();
+    }
   }
 
   _showPlan() { this.shadowRoot.querySelector(".stage")?.scrollIntoView({ block: "center", behavior: "smooth" }); }
@@ -829,6 +898,8 @@ const EDITOR_CSS = `
   .dot { width: 28px; height: 28px; }
   .dot::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: #0277bd; border: 2px solid #fff; }
   .tag.extra { background: #0277bd; color: #fff; border-color: #0277bd; z-index: 1; }
+  .upload { display: grid; gap: 2px; justify-items: start; }
+  .error { color: var(--error-color, #c62828); }
   h3 { margin: 10px 0 -6px; font-size: 1.05rem; font-weight: 500; }
   .tag { padding: 4px 8px; font-size: 12px; background: #fff; color: #1c1f24; border: 1px solid #5a6473; border-radius: 6px; white-space: nowrap; }
 `;

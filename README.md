@@ -8,7 +8,7 @@ A Home Assistant dashboard card that paints live room temperatures over your flo
 - Extra sensors anywhere on the plan, such as by a window
 - Outside temperature around the house, with the inside average and the difference
 - Playback of the last 24 hours
-- Everything is set up in the card editor, including drawing the rooms
+- Everything is set up in the card editor, including uploading the plan and drawing the rooms
 
 ## Install with HACS
 
@@ -25,13 +25,14 @@ A Home Assistant dashboard card that paints live room temperatures over your flo
 
 ## Set up
 
-1. Copy a floor plan image to `config/www`, for example `floorplan.png`. A plan with a white background works best.
-2. Edit a dashboard and add the **Home Temperatures Heatmap Card**.
-3. Enter `/local/floorplan.png` as the image.
-4. Select **Add room**, tap the room's corners on the plan, then choose its sensor.
-5. Drag each label to where its sensor is.
+1. Edit a dashboard and add the **Home Temperatures Heatmap Card**.
+2. Select **Upload floor plan** and choose your image. PNG, JPEG and SVG all work, ideally with a white background.
+3. Select **Add room**, tap the room's corners on the plan, then choose its sensor.
+4. Drag each label to where its sensor is.
 
-Files in `config/www` can be opened by anyone who can reach your Home Assistant address, without signing in.
+The plan is stored in Home Assistant with your other uploaded images. It gets a random address, but anyone who has that address and can reach your Home Assistant can open it without signing in.
+
+You can also enter an image address instead, such as `/local/floorplan.png` for a file in `config/www`.
 
 ## Options
 
@@ -39,7 +40,7 @@ Everything here can be set in the editor, except `show_names` and `history`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `image` | | Floor plan image |
+| `image` | | Floor plan address, filled in when you upload one |
 | `title` | | Card title |
 | `min`, `max` | `16`, `28` (`61`, `82` for °F) | Temperatures at each end of the colour scale |
 | `mode` | `smooth` | `smooth` fades between rooms, `rooms` uses one colour per room |
