@@ -596,8 +596,34 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
     return Object.values(this._hass.states)
       .filter((s) => s.entity_id.startsWith("sensor.") &&
         (s.attributes.device_class === "temperature" || /^°[CF]$/.test(s.attributes.unit_of_measurement || "")))
-      .map((s) => [s.entity_id, s.attributes.friendly_name || s.entity_id])
-      .sort((a, b) => a[1].localeCompare(b[1]));
+      .map((s) => [s.entity_id, s.attributes.friendly_name || s.entity_id, this._area(s.entity_id)]);
+  }
+
+  // An entity's own area wins over its device's, as in the rest of Home Assistant.
+  _area(id) {
+    const { entities, devices, areas } = this._hass;
+    const entity = entities?.[id];
+    return areas?.[entity?.area_id || devices?.[entity?.device_id]?.area_id]?.name || "";
+  }
+
+  // Fill a dropdown with [id, name, area] choices, grouped and sorted by area. No area comes last.
+  _addChoices(select, choices) {
+    const lang = this._hass.locale?.language;
+    const order = (a, b) => a.localeCompare(b, lang, { numeric: true, sensitivity: "base" });
+    const groups = new Map();
+    choices.forEach((choice) => groups.set(choice[2], [...(groups.get(choice[2]) || []), choice]));
+    [...groups.keys()].sort((a, b) => !a - !b || order(a, b)).forEach((area) => {
+      const group = el("optgroup", { label: area || "No area" });
+      groups.get(area).sort((a, b) => order(a[1], b[1])).forEach(([id, name]) => group.append(new Option(`${name} (${id})`, id)));
+      select.append(group);
+    });
+  }
+
+  _sensorField(label, select, id) {
+    const field = this._field(label, select);
+    const area = id && this._area(id);
+    if (area) field.append(el("span", { textContent: `Location: ${area}` }));
+    return field;
   }
 
   _field(label, input) { return el("label", {}, el("span", { textContent: label }), input); }
@@ -623,11 +649,14 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
 
     const sensors = this._sensors();
     const outside = el("select", {}, new Option("Don't show", ""));
-    const weather = Object.values(this._hass.states).filter((s) => s.entity_id.startsWith("weather."))
-      .map((s) => [s.entity_id, `${s.attributes.friendly_name || s.entity_id}, live only`]);
-    const choices = [...sensors, ...weather];
-    if (c.outside && !choices.some(([id]) => id === c.outside)) choices.push([c.outside, c.outside]);
-    choices.forEach(([id, name]) => outside.append(new Option(`${name} (${id})`, id)));
+    const weather = Object.values(this._hass.states).filter((s) => s.entity_id.startsWith("weather."));
+    if (weather.length) {
+      const group = el("optgroup", { label: "Weather (current temperature only)" });
+      weather.forEach((s) => group.append(new Option(`${s.attributes.friendly_name || s.entity_id} (${s.entity_id})`, s.entity_id)));
+      outside.append(group);
+    }
+    this._addChoices(outside, sensors);
+    if (c.outside && ![...outside.options].some((o) => o.value === c.outside)) outside.append(new Option(c.outside, c.outside));
     outside.value = c.outside || "";
     outside.onchange = () => { if (outside.value) c.outside = outside.value; else delete c.outside; this._commit(); };
 
@@ -638,7 +667,7 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
       el("div", { className: "row" },
         this._field("Minimum temperature", text("min", "16", "number")),
         this._field("Maximum temperature", text("max", "28", "number"))),
-      this._field("Outside temperature", outside),
+      this._sensorField("Outside temperature", outside, c.outside),
       this._field("Style", mode),
       ...(mode.value === "smooth" ? [this._field("Fade width (1 sharp, 20 very soft)", text("fade", "8", "number"))] : []),
     );
@@ -712,10 +741,10 @@ class HomeTemperaturesHeatmapCardEditor extends HTMLElement {
   _picker(target, sensors) {
     const select = el("select", {}, new Option("Choose a sensor", ""));
     if (target.entity && !sensors.some(([id]) => id === target.entity)) select.append(new Option(target.entity, target.entity));
-    sensors.forEach(([id, name]) => select.append(new Option(`${name} (${id})`, id)));
+    this._addChoices(select, sensors);
     select.value = target.entity || "";
     select.onchange = () => { target.entity = select.value; this._commit(); };
-    return this._field("Temperature sensor", select);
+    return this._sensorField("Temperature sensor", select, target.entity);
   }
 
   _extra(sensor, i, sensors) {

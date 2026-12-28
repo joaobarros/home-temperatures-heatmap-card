@@ -27,7 +27,7 @@ A Home Assistant dashboard card that paints live room temperatures over your flo
 
 1. Edit a dashboard and add the **Home Temperatures Heatmap Card**.
 2. Select **Upload floor plan** and choose your image. PNG, JPEG and SVG all work, ideally with a white background.
-3. Select **Add room**, tap the room's corners on the plan, then choose its sensor.
+3. Select **Add room**, tap the room's corners on the plan, then choose its sensor. Sensors are grouped by their Home Assistant area.
 4. Drag each label to where its sensor is.
 
 The plan is stored in Home Assistant with your other uploaded images. It gets a random address, but anyone who has that address and can reach your Home Assistant can open it without signing in.
